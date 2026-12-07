@@ -1,0 +1,108 @@
+name: Package engine and release
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: Dépôt source (owner/repo)
+        default: remi-kailli/blender-procedural-animation-skill
+      upstream_ref:
+        description: Branche, tag ou SHA (vide = branche par défaut)
+        default: ""
+      release_tag:
+        description: Tag de la release (vide = engine-AAAAMMJJ-<sha7>)
+        default: ""
+      include_examples:
+        description: Joindre le code de l'exemple Octet
+        type: boolean
+        default: true
+      run_blender_tests:
+        description: Installer Blender (apt) et lancer aussi les micro-fixtures
+        type: boolean
+        default: false
+      prerelease:
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: package-engine
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.upstream_repo }}
+          ref: ${{ inputs.upstream_ref }}
+          path: upstream
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Résoudre la révision source
+        id: rev
+        working-directory: upstream
+        run: |
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "ctime=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+          tag="${{ inputs.release_tag }}"
+          [ -n "$tag" ] || tag="engine-$(date -u +%Y%m%d)-${sha:0:7}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Valider les skills (liens, orphelins, syntaxe)
+        run: python3 upstream/skills/procedural-blender-animation/scripts/validate_suite.py --skills-root upstream/skills --report validate-report.json
+
+      - name: Tests (stdlib)
+        working-directory: upstream
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Tests Blender (optionnel)
+        if: ${{ inputs.run_blender_tests }}
+        working-directory: upstream
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq blender
+          BLENDER_EXECUTABLE=$(command -v blender) python3 -m unittest discover -s tests -v
+
+      - name: Empaqueter
+        run: |
+          python3 scripts/package_engine.py \
+            --src upstream --out dist \
+            --tag "${{ steps.rev.outputs.tag }}" \
+            --upstream "${{ inputs.upstream_repo }}" \
+            --sha "${{ steps.rev.outputs.sha }}" \
+            --commit-time "${{ steps.rev.outputs.ctime }}" \
+            --include-examples "${{ inputs.include_examples }}"
+          cp validate-report.json dist/
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-${{ steps.rev.outputs.tag }}
+          path: dist/
+          retention-days: 30
+
+      - name: Publier la release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.rev.outputs.tag }}
+          PRE: ${{ inputs.prerelease }}
+        run: |
+          flags=""; [ "$PRE" = "true" ] && flags="--prerelease"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --notes-file dist/RELEASE_NOTES.md
+          else
+            gh release create "$TAG" dist/* --title "Engine $TAG" --notes-file dist/RELEASE_NOTES.md $flags
+          fi
+          echo "### Release $TAG" >> "$GITHUB_STEP_SUMMARY"
+          gh release view "$TAG" --json url -q .url >> "$GITHUB_STEP_SUMMARY"
